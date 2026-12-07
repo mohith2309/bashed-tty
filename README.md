@@ -11,6 +11,7 @@ A full-screen **Bash** terminal client for [Hacker News](https://news.ycombinato
 - `awk`, `sed`, `fold`, `stty`, `tr`, `grep`, `xargs`, `mktemp`, `chmod`, `rm`
 - `open` on macOS or `xdg-open` on Linux for browser opening
 - `C.UTF-8`, `UTF-8`, or `en_US.UTF-8` locale preferred; ASCII titles still work
+- `jq`, **only** for `search` / in-app Hacker News full-text search
 
 ## Install
 
@@ -35,12 +36,17 @@ Or clone this repository and run `./tty_client.sh`.
 ## Run
 
 ```sh
-bashed-tty            # top stories
-bashed-tty new        # newest
-bashed-tty best       # best
+bashed-tty                         # top stories
+bashed-tty new                     # newest
+bashed-tty best                    # best
+bashed-tty search "rust terminal"  # Hacker News full-text search
+bashed-tty google "rust terminal"  # Google search in your browser
 ```
 
-`bashed-tty help` prints usage. The client needs a real interactive terminal.
+Feed commands, `search`, and `google` are CLI shortcuts; the in-app shortcuts
+below are available inside the app too. `bashed-tty help` prints usage. The
+full-screen client needs a real interactive terminal; `search` and `google` do
+not.
 
 ## Controls
 
@@ -48,19 +54,26 @@ bashed-tty best       # best
 | --- | --- |
 | `j` / `k`, `Down` / `Up` | Move or scroll |
 | `Enter`, `Right` | Open story and comments |
-| `o` | Open story URL in browser |
+| `o` | Open original story, or Hacker News discussion if no external URL |
+| `s` | Open a Google search for the selected title |
+| `S` | Prompt for Hacker News full-text search |
+| `m` | Load 30 more stories or results |
 | `Tab`, `1`, `2`, `3` | Top / new / best feeds |
 | `g` / `G` | First / last |
-| `r` | Reload current feed or comments |
+| `r` | Reload current feed or results; in detail, reload comments |
 | `?` | Help |
 | `q` | Back; quit from list |
 | `Esc`, `Left` | Back in detail view |
 
-In detail view, `j/k` scrolls comments and `Esc`, `Left`, or `q` returns to the list. `o` opens the original story URL, or the Hacker News discussion when no external URL exists.
+In detail view, `j/k` scrolls comments, `s` Google-searches the title, and
+`Esc`, `Left`, or `q` returns to the list. `o` opens the original story URL, or
+the Hacker News discussion when no external URL exists.
 
 ## Notes
 
 - Story data comes from the public Hacker News Firebase API. No account or API key is required.
+- Full-text search uses the public Hacker News Algolia search API and requires `jq`.
+- `s` / `bashed-tty google QUERY` open Google in your browser; Google results are not scraped and no Google API key is required.
 - HTML in comments is converted to readable plain text. Scripts are not executed.
 - Feeds are cached only in a temporary directory for the current session; it is removed on exit.
 - Rendering updates changed lines, renders on input rather than while idle, caches terminal size periodically, and fetches items concurrently.

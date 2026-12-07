@@ -11,18 +11,24 @@
 #   ./tty_client.sh          # top stories
 #   ./tty_client.sh new      # newest
 #   ./tty_client.sh best     # best
+#   ./tty_client.sh search QUERY
+#   ./tty_client.sh google QUERY
 #
 # Keys
 #   j / k / arrows   move, scroll
 #   enter            open a story and its comments
 #   o                open the story in your browser
+#   s                Google-search the selected title
+#   S                search Hacker News full text
+#   m                load 30 more stories or results
 #   tab              next feed      1 / 2 / 3   jump to a feed
 #   g / G            jump to start / end
 #   r                reload
 #   ?                help
 #   q                back / quit
 #
-# Needs: bash 3.2+, curl, awk, sed, fold, stty (macOS and Linux both work).
+# Needs: bash 3.2+, curl, awk, sed, fold, stty; jq for Hacker News search.
+# Core rendering has no other dependencies (macOS and Linux both work).
 
 set -o pipefail
 
@@ -164,6 +170,24 @@ trunc_set() { # $1 output variable, $2 text, $3 max width
 
 space_set() { printf -v "$1" '%*s' "$2" ''; }
 
+urlencode() { # percent-encode one query string, byte-for-byte
+  local LC_ALL=C
+  local string=$1 i c hex
+  local encoded=""
+  for (( i=0; i < ${#string}; i++ )); do
+    c=${string:i:1}
+    case $c in
+      [a-zA-Z0-9.~_-]) encoded+="$c" ;;
+      *)
+        printf -v hex '%02X' "'$c"
+        hex=${hex: -2}   # Bash prints signed bytes as FFFFFFFFFFFFFFxx.
+        encoded+="%$hex"
+        ;;
+    esac
+  done
+  printf '%s' "$encoded"
+}
+
 domain() {
   local u=$1
   [[ -z $u ]] && { printf ''; return; }
@@ -190,6 +214,9 @@ ago() {
 
 # ------------------------------------------------------------------ state ----
 FEED=top
+SOURCE=feed
+SEARCH_QUERY=""
+MORE_COUNT=30
 CURSOR=0
 SCROLL=0
 VIEW=list
@@ -360,6 +387,7 @@ reset_stories() {
 
 load_feed() {
   local feed=$1 ids=() id list=() i=0
+  SOURCE=feed
   STATUS="loading /$feed ..."
   BUSY=1
   draw
@@ -395,6 +423,61 @@ load_feed() {
 
   BUSY=0
   STATUS="${#S_TITLE[@]} stories"
+  draw
+}
+
+load_search() { # $1 = Hacker News full-text query
+  local query="$1" ids=() id i=0
+  local search_file="$CACHE/search_query.json"
+  local search_url
+  local limit=${STORY_LIMIT:-60}
+
+  [[ -n $query ]] || { STATUS="empty search"; return 1; }
+  if ! command -v jq >/dev/null 2>&1; then
+    STATUS="Hacker News search needs jq"
+    draw
+    return 1
+  fi
+
+  SOURCE=search
+  SEARCH_QUERY=$query
+  STATUS="searching: $query ..."
+  BUSY=1
+  CURSOR=0
+  SCROLL=0
+  draw
+
+  search_url="https://hn.algolia.com/api/v1/search?query=$(urlencode "$query")&tags=story&hitsPerPage=$limit"
+  if ! fetch_one "$search_url" "$search_file"; then
+    BUSY=0
+    STATUS="could not reach Hacker News search - press r to retry"
+    draw
+    return 1
+  fi
+
+  while IFS= read -r id; do
+    [[ $id =~ ^[0-9]+$ ]] && ids+=("$id")
+  done < <(jq -r '.hits[].objectID // empty' "$search_file" 2>/dev/null)
+  ids=("${ids[@]:0:limit}")
+  reset_stories
+
+  while (( i < ${#ids[@]} )); do
+    fetch_many "${ids[@]:i:BATCH}"
+    for id in "${ids[@]:i:BATCH}"; do
+      [[ -s $CACHE/item_$id.json ]] || continue
+      parse_item "$CACHE/item_$id.json"
+      [[ -n $J_title || -n $J_by ]] || continue
+      add_story
+    done
+    i=$(( i + BATCH ))
+    STATUS="${#S_TITLE[@]} search results"
+    draw
+  done
+
+  BUSY=0
+  if (( ${#S_TITLE[@]} == 0 )); then STATUS="no search results"; else STATUS="${#S_TITLE[@]} search results"; fi
+  draw
+  return 0
 }
 
 prefetch_thread() { # ids... - pull every level in one parallel round first
@@ -503,11 +586,11 @@ draw_footer() {
   lb_reset
   lb_add "$BG_FRAME" " "
   if [[ $VIEW == detail ]]; then
-    local pairs=("j/k:scroll" "o:browser" "esc:back" "q:quit")
+    local pairs=("j/k:scroll" "o:browser" "s:google" "esc:back" "q:back")
   elif (( SHOW_HELP )); then
     local pairs=("any key:close")
   else
-    local pairs=("j/k:move" "enter:open" "o:browser" "tab:feed" "r:reload" "?:help" "q:quit")
+    local pairs=("j/k:move" "enter:open" "o:browser" "s:google" "S:search" "m:more" "tab:feed" "r:reload" "?:help" "q:quit")
   fi
   for k in "${pairs[@]}"; do
     lb_add "$BG_FRAME$FG_PRI$B" "${k%%:*}"
@@ -667,9 +750,12 @@ draw_help() {
     "j / k, arrows|move or scroll"
     "enter|open story and comments"
     "o|open the story in your browser"
+    "s|Google-search the selected title"
+    "S|search Hacker News full text"
+    "m|load 30 more stories or results"
     "tab, 1 2 3|switch between top / new / best"
     "g / G|jump to start or end"
-    "r|reload the current feed"
+    "r|reload the current feed or results"
     "esc|back to the list"
     "q|back, or quit from the list"
   )
@@ -729,15 +815,58 @@ story_url() {
   fi
 }
 
+open_url() { # $1 = absolute URL
+  local url="$1"
+  if command -v open >/dev/null 2>&1; then
+    if open "$url" >/dev/null 2>&1; then return 0; fi
+  elif command -v xdg-open >/dev/null 2>&1; then
+    if xdg-open "$url" >/dev/null 2>&1; then return 0; fi
+  fi
+  return 1
+}
+
 open_browser() {
   local url
   url=$(story_url)
-  if command -v open >/dev/null 2>&1; then
-    open "$url" >/dev/null 2>&1
-  elif command -v xdg-open >/dev/null 2>&1; then
-    xdg-open "$url" >/dev/null 2>&1
+  if open_url "$url"; then STATUS="opened in browser"; else STATUS="could not open browser; URL: $url"; fi
+}
+
+google_url() { # $1 = query
+  printf 'https://www.google.com/search?q=%s' "$(urlencode "$1")"
+}
+
+open_google_search() { # $1 = query
+  local query="$1" url
+  if [[ -z $query ]]; then STATUS="nothing to search for"; return; fi
+  url=$(google_url "$query")
+  if open_url "$url"; then STATUS="opened Google search"; else STATUS="could not open browser; URL: $url"; fi
+}
+
+search_prompt() {
+  local query=""
+  stty echo icanon 2>/dev/null
+  printf '\e[?25h\e[%d;1H\e[2K' "$ROWS"
+  read -r -p "Search Hacker News: " query || query=""
+  stty -echo -icanon 2>/dev/null
+  printf '\e[?25l\e[2K'
+  FRAME_LINES=()
+  if [[ -n $query ]]; then load_search "$query"; fi
+}
+
+more_stories() {
+  local preserve_cursor=$CURSOR preserve_scroll=$SCROLL
+  STORY_LIMIT=$(( STORY_LIMIT + MORE_COUNT ))
+  if [[ $SOURCE == search ]]; then
+    local query="$SEARCH_QUERY"
+    rm -f "$CACHE/search_query.json"
+    load_search "$query"
+  else
+    load_feed "$FEED"
   fi
-  STATUS="opened in browser"
+  CURSOR=$preserve_cursor
+  SCROLL=$preserve_scroll
+  if (( CURSOR >= ${#S_TITLE[@]} )); then CURSOR=$(( ${#S_TITLE[@]} - 1 )); fi
+  if (( CURSOR < 0 )); then CURSOR=0; fi
 }
 
 switch_feed() { # $1 = +1 / -1 around the feed ring
@@ -754,7 +883,7 @@ switch_feed() { # $1 = +1 / -1 around the feed ring
 }
 
 go_feed() { # $1 = absolute feed name
-  [[ $1 == "$FEED" ]] && return
+  if [[ $1 == "$FEED" && $SOURCE == feed ]]; then return; fi
   FEED=$1
   CURSOR=0
   SCROLL=0
@@ -789,6 +918,7 @@ handle() {
       g)      DSCROLL=0 ;;
       G)      DSCROLL=999999 ;;
       o)      open_browser ;;
+      s)      open_google_search "${S_TITLE[CURSOR]}" ;;
       r)      load_comments ;;
     esac
     return
@@ -807,7 +937,14 @@ handle() {
       fi
       ;;
     o)      open_browser ;;
-    r)      load_feed "$FEED" ;;
+    s)
+      if (( count > 0 )); then open_google_search "${S_TITLE[CURSOR]}"; fi
+      ;;
+    S)      search_prompt ;;
+    m)      more_stories ;;
+    r)
+      if [[ $SOURCE == search ]]; then load_search "$SEARCH_QUERY"; else load_feed "$FEED"; fi
+      ;;
     '?')    SHOW_HELP=1 ;;
     tab)    switch_feed 1 ;;
     backtab) switch_feed -1 ;;
@@ -818,14 +955,69 @@ handle() {
   esac
 }
 
+search_cli() { # $1 = query
+  local query="$1" i=0
+  local count
+
+  [[ -n $query ]] || { printf 'Search query is required.\n' >&2; return 2; }
+  command -v curl >/dev/null 2>&1 || { printf 'bashed tty needs curl\n' >&2; return 1; }
+  command -v jq >/dev/null 2>&1 || { printf 'Hacker News search needs jq\n' >&2; return 1; }
+
+  CACHE=$(mktemp -d "${TMPDIR:-/tmp}/bashed-tty.XXXXXX") || return 1
+  trap - EXIT
+  trap 'exit 130' INT TERM
+  draw() { :; }  # load_search reports progress; CLI prints final results
+
+  SOURCE=search
+  SEARCH_QUERY=$query
+  CURSOR=0
+  SCROLL=0
+  BUSY=0
+  STATUS=""
+  STORY_LIMIT=${STORY_LIMIT:-60}
+  if ! load_search "$query"; then
+    printf '%s\n' "${STATUS:-Search failed}" >&2
+    rm -rf "$CACHE"
+    return 1
+  fi
+
+  count=${#S_TITLE[@]}
+  if (( count == 0 )); then
+    printf 'No search results.\n'
+  else
+    while (( i < count )); do
+      printf '%d. %s\n' $(( i + 1 )) "${S_TITLE[i]}"
+      [[ -n ${S_URL[i]} ]] && printf '   %s\n' "${S_URL[i]}"
+      printf '   %s pts | %s | %s comments\n' "${S_SCORE[i]}" "${S_BY[i]}" "${S_CMT[i]}"
+      i=$(( i + 1 ))
+    done
+  fi
+
+  rm -rf "$CACHE"
+  return 0
+}
+
+google_cli() { # $1 = query
+  local query="$1" url
+  [[ -n $query ]] || { printf 'Search query is required.\n' >&2; return 2; }
+  url=$(google_url "$query")
+  open_url "$url"
+  printf '%s\n' "$url"
+}
+
 # -------------------------------------------------------------------- main --
 usage() {
   cat <<'EOF'
 bashed tty - a terminal client for Hacker News
 
-usage: ./tty_client.sh [top|new|best]
+usage:
+  ./tty_client.sh [top|new|best]   Full-screen feed
+  ./tty_client.sh search QUERY     Search Hacker News full text
+  ./tty_client.sh google QUERY     Open Google search in your browser
 
-keys: j/k move · enter open · o browser · tab feed · r reload · ? help · q quit
+keys:
+  j/k move · enter open · o browser · s Google · S search · m more
+  tab feed · r reload · ? help · q quit
 EOF
 }
 
@@ -834,6 +1026,18 @@ main() {
   case $arg in
     -h|--help|help) usage; exit 0 ;;
     top|new|best) FEED=$arg ;;
+    search)
+      shift
+      if [ "$#" -eq 0 ]; then printf 'Search query is required.\n' >&2; usage >&2; exit 2; fi
+      search_cli "$*"
+      exit $?
+      ;;
+    google)
+      shift
+      if [ "$#" -eq 0 ]; then printf 'Search query is required.\n' >&2; usage >&2; exit 2; fi
+      google_cli "$*"
+      exit $?
+      ;;
     *) printf 'unknown feed: %s\n\n' "$arg" >&2; usage >&2; exit 2 ;;
   esac
 
