@@ -2,6 +2,8 @@
 
 A full-screen **Bash** terminal client for [Hacker News](https://news.ycombinator.com/). Browse top, new, and best stories; read comments; move through feeds; open stories in your browser; reload; and see keyboard help. This is a custom client built for the Bashed **Custom client** challenge.
 
+![Bashed TTY showing live Hacker News stories](screenshot.jpg)
+
 ## Requirements
 
 - Bash 3.2+ (including macOS's system Bash)
